@@ -62,10 +62,17 @@ dotnet build   # rebuild BEFORE running with --no-build, or the app won't see th
 | Team | List members; admins change roles and remove people. A company always keeps at least one admin. Removing someone ends their sessions and unassigns their tasks |
 | Invitations | Admin creates an invite and gets a one-time link to share by hand (email is postponed). Only a SHA-256 hash of the token is stored; links expire in 7 days and work once |
 | Projects and tasks | Per-company projects with a drag-and-drop To do / In progress / Done board, priority, assignees, due dates and overdue flags, task comments, search and filters, archive |
+| Live boards | SignalR tells open boards when a project changes. Only authorized viewers of that project can subscribe. Boards reload the current data after reconnecting, and task moves and detail edits can be saved independently. |
 | Dashboard | Open and overdue counts, work finished this week, "my tasks", progress, and a live activity feed |
 | Activity feed | Append-only record of who did what, shown newest first |
 | Settings | Edit your profile, rename the company (admins), choose light / dark / system theme, change password |
 | UI | Angular 21 standalone components and signals, Tailwind 3.4 with a semantic token system, dark mode, toasts, accessible confirm dialogs, loading skeletons |
+
+## How live boards work
+
+Open the same project in two signed-in browsers. When one person moves, edits, or comments on a task, both boards fetch the current project snapshot. The SignalR message carries no task data, and subscriptions are scoped to a company and project. On reconnect the board fetches a fresh snapshot. The local starter keeps subscriptions in the API process.
+
+Clients can move a task with `PATCH /api/projects/{id}/tasks/{taskId}/status`. A full `PUT` edit requires the `editVersion` from the task response. Omit `status` to keep the task's current column. A stale detail edit gets a `409`, and the board lets the editor review the latest values and apply their changes to the new version before saving.
 
 ## How multi-tenancy works
 
@@ -89,8 +96,8 @@ dotnet build   # rebuild BEFORE running with --no-build, or the app won't see th
 
 - Backend: `dotnet build` passes with 0 warnings and 0 errors (.NET SDK 10.0.402).
 - Frontend: `npm install && npm run build` passes.
-- **76 automated xUnit tests pass** (`dotnet test`). They start the real API in memory against SQLite and cover tenant isolation (including a mutation check: removing a query filter makes 7 tests fail), roles and the last-admin rule, the invite lifecycle (expiry, reuse, revoke, hashed storage), refresh tokens, rate limiting, validation, and task priority (including Low, which was once stored as Medium).
-- **30 browser tests pass** (`cd web && npx playwright test`, Chromium). They start the real API and the Angular app against a throwaway database and drive: registration and sign-in (including the sign-out-then-sign-in regression and crafted `returnUrl` values), sign-out revoking the refresh token, projects and search, the kanban board (add, drag between columns, drawer, comments, filter, priority), another company's data staying invisible, inviting and accepting teammates (single use, revoke, member view), profile and theme settings, and changing the password. They need ports 4200 and 5000 free, because the web app calls `http://localhost:5000/api` and the API allows only `http://localhost:4200`. Each regression test was shown to fail when its bug is put back.
+- **80 automated xUnit tests pass** (`dotnet test`). They start the real API in memory against SQLite and cover tenant isolation (including a mutation check: removing a query filter makes 7 tests fail), roles and the last-admin rule, the invite lifecycle (expiry, reuse, revoke, hashed storage), refresh tokens, rate limiting, validation, task priority (including Low, which was once stored as Medium), and concurrent task moves and edits.
+- **31 browser tests** (`cd web && npx playwright test`, Chromium). They start the real API and the Angular app against a throwaway database and drive registration and sign-in (including the sign-out-then-sign-in regression and crafted `returnUrl` values), sign-out revoking the refresh token, projects and search, the kanban board (add, drag between columns, drawer, comments, filter, priority), live updates and reconnects, conflicting drafts, tenant-private subscriptions, inviting and accepting teammates (single use, revoke, member view), profile and theme settings, and changing the password. They need ports 4200 and 5000 free, because the web app calls `http://localhost:5000/api` and the API allows only `http://localhost:4200`.
 - **6 unit tests** for the sign-in redirect rule (`cd web && npm test`, Node's built-in runner, no extra framework).
 - CI (`.github/workflows/ci.yml`) runs the API tests on Linux and Windows with warnings as errors, the web build and unit tests, and the browser tests.
 - Verified against the running servers: CORS preflight for every endpoint the browser uses, and the 401 → refresh → retry sequence the Angular interceptor relies on.

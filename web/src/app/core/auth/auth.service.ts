@@ -1,7 +1,7 @@
 import { HttpClient } from '@angular/common/http';
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
-import { Observable, catchError, finalize, map, of, shareReplay, tap } from 'rxjs';
+import { Observable, catchError, finalize, firstValueFrom, map, of, shareReplay, tap } from 'rxjs';
 import { environment } from '../../../environments/environment';
 
 export interface AuthResponse {
@@ -82,6 +82,19 @@ export class AuthService {
       );
     }
     return this.refreshing$;
+  }
+
+  async tokenForConnection(): Promise<string> {
+    const token = this.token();
+    if (!token) return '';
+    try {
+      const payload = token.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/');
+      const { exp } = JSON.parse(atob(payload));
+      if (typeof exp === 'number' && exp * 1000 > Date.now() + 30_000) return token;
+    } catch {
+      // The API validates the token. Only the expiry hint is used here to decide whether to refresh it.
+    }
+    return (await firstValueFrom(this.refresh())) ? (this.token() ?? '') : '';
   }
 
   /** Updates the displayed name/company after the user edits them, without a new sign-in. */

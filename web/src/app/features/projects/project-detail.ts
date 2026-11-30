@@ -1,6 +1,9 @@
-import { Component, OnInit, computed, inject, input, signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
+import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router, RouterLink } from '@angular/router';
+import { EMPTY, Subject, Subscription, catchError, debounceTime, startWith, switchMap } from 'rxjs';
+import { BoardConnection, ProjectBoardLive } from '../../core/api/project-board-live';
 import { Project, ProjectTask, ProjectsApi, TaskComment, TaskInput, TaskPriority, TaskStatus } from '../../core/api/projects.api';
 import { TeamApi, TeamMember } from '../../core/api/team.api';
 import { AuthService } from '../../core/auth/auth.service';
@@ -25,7 +28,12 @@ interface Column {
         <app-icon name="arrowLeft" [size]="16" /> All projects
       </a>
 
-      @if (!project()) {
+      @if (!project() && boardError()) {
+        <div class="card flex flex-wrap items-center justify-between gap-3 p-4" role="status">
+          <p class="text-sm text-muted">{{ boardError() }}</p>
+          <button type="button" class="btn-secondary" (click)="loadAll()">Retry board</button>
+        </div>
+      } @else if (!project()) {
         <div class="space-y-3" aria-busy="true"><div class="skeleton h-9 w-1/3"></div><div class="skeleton h-64"></div></div>
       } @else {
         @let p = project()!;
@@ -41,7 +49,11 @@ interface Column {
               <span class="text-xs text-muted">{{ p.doneCount }}/{{ p.taskCount }} done</span>
             </div>
           </div>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs text-muted" role="status">{{ connectionLabel() }}</span>
+            @if (connection() === 'offline' || boardError()) {
+              <button type="button" class="btn-ghost btn-sm" (click)="loadAll()">Refresh board</button>
+            }
             <button type="button" class="btn-secondary" (click)="toggleArchive(p)"><app-icon name="archive" [size]="16" /> {{ p.isArchived ? 'Restore' : 'Archive' }}</button>
             @if (auth.isAdmin()) {
               <button type="button" class="btn-secondary text-danger" (click)="deleteProject(p)"><app-icon name="trash" [size]="16" /> Delete</button>
@@ -101,6 +113,7 @@ interface Column {
                   <li
                     class="card cursor-grab p-3 transition hover:border-brand active:cursor-grabbing"
                     [class.opacity-40]="dragging()?.id === t.id"
+                    [class.board-card-enter]="moves().has(t.id) || recentlyMoved().has(t.id)"
                     draggable="true"
                     (dragstart)="onDragStart($event, t)"
                     (dragend)="dragging.set(null); dropTarget.set(null)"
@@ -146,6 +159,24 @@ interface Column {
           </header>
 
           <div class="flex-1 space-y-5 overflow-y-auto p-5">
+            @if (conflict() || !latestTask()) {
+              <div class="space-y-2 rounded-lg border border-line bg-subtle p-3 text-sm" role="status">
+                @if (latestTask(); as latest) {
+                  <p>This task changed. Your draft is still here.</p>
+                  <details class="text-xs text-muted">
+                    <summary class="cursor-pointer">Current task values</summary>
+                    <div class="mt-2 space-y-1">
+                      <p class="font-semibold text-ink">{{ latest.title }}</p>
+                      @if (latest.description) { <p class="max-h-28 overflow-auto whitespace-pre-wrap break-words">{{ latest.description }}</p> }
+                      <p>{{ nameOf(latest.assigneeUserId) }} · {{ latest.priority }} priority @if (latest.dueDate) { · Due {{ date(latest.dueDate) }} }</p>
+                    </div>
+                  </details>
+                  <button type="button" class="btn-secondary btn-sm" [disabled]="latest.editVersion === t.editVersion" (click)="rebaseDraft(t, latest)">Apply my edits to latest version</button>
+                } @else {
+                  <p>This task is no longer on the board. Your draft is still here.</p>
+                }
+              </div>
+            }
             <div>
               <label class="label" for="d-title">Title</label>
               <input id="d-title" class="input" [(ngModel)]="draft.title" maxlength="300" />
@@ -182,7 +213,7 @@ interface Column {
 
             <div class="flex justify-between">
               <button type="button" class="btn-ghost text-danger" (click)="removeTask(t)"><app-icon name="trash" [size]="16" /> Delete</button>
-              <button type="button" class="btn-primary" [disabled]="!draft.title.trim() || savingTask()" (click)="saveTask(t)">{{ savingTask() ? 'Saving…' : 'Save changes' }}</button>
+              <button type="button" class="btn-primary" [disabled]="!draft.title.trim() || savingTask() || conflict() || !latestTask() || project()?.isArchived" (click)="saveTask(t)">{{ savingTask() ? 'Saving…' : 'Save changes' }}</button>
             </div>
 
             <hr class="border-line" />
@@ -213,12 +244,13 @@ interface Column {
     }
   `,
 })
-export class ProjectDetail implements OnInit {
+export class ProjectDetail {
   /** Bound from the :id route parameter. */
   readonly id = input.required<string>();
 
   protected readonly auth = inject(AuthService);
   private readonly api = inject(ProjectsApi);
+  private readonly live = inject(ProjectBoardLive);
   private readonly teamApi = inject(TeamApi);
   private readonly router = inject(Router);
   private readonly toast = inject(ToastService);
@@ -229,6 +261,18 @@ export class ProjectDetail implements OnInit {
   protected readonly members = signal<TeamMember[]>([]);
   protected readonly selected = signal<ProjectTask | null>(null);
   protected readonly comments = signal<TaskComment[]>([]);
+  protected readonly boardError = signal('');
+  protected readonly connection = signal<BoardConnection>('connecting');
+  protected readonly moves = signal(new Map<string, TaskStatus>());
+  protected readonly recentlyMoved = signal(new Set<string>());
+  protected readonly conflict = signal(false);
+  protected readonly latestTask = computed(() => this.tasks().find((task) => task.id === this.selected()?.id));
+  protected readonly connectionLabel = computed(() => ({
+    connecting: 'Connecting to board', live: 'Live updates', reconnecting: 'Reconnecting…', offline: 'Live updates offline',
+  })[this.connection()]);
+  private readonly refreshes = new Subject<void>();
+  private boardWork = new Subscription();
+  private commentRequest = new Subscription();
 
   protected readonly search = signal('');
   protected readonly assignee = signal('');
@@ -251,12 +295,16 @@ export class ProjectDetail implements OnInit {
     const q = this.search().trim().toLowerCase();
     const who = this.assignee();
     const me = this.auth.session()?.userId;
+    const pending = this.moves();
     return this.tasks().filter((t) => {
       if (q && !t.title.toLowerCase().includes(q)) return false;
       if (who === 'me') return t.assigneeUserId === me;
       if (who === 'none') return t.assigneeUserId === null;
       if (who) return t.assigneeUserId === who;
       return true;
+    }).map((task) => {
+      const status = pending.get(task.id);
+      return status ? { ...task, status, isOverdue: status !== 'Done' && task.isOverdue } : task;
     });
   });
 
@@ -275,9 +323,11 @@ export class ProjectDetail implements OnInit {
   protected draftDue = '';
   protected commentText = '';
 
-  ngOnInit() {
-    this.loadAll();
-    this.teamApi.list().subscribe({ next: (m) => this.members.set(m), error: (e) => this.toast.error(messageOf(e)) });
+  constructor() {
+    effect((cleanup) => {
+      const id = this.id();
+      cleanup(untracked(() => this.watchBoard(id)));
+    });
   }
 
   protected tasksIn(status: TaskStatus) {
@@ -300,7 +350,7 @@ export class ProjectDetail implements OnInit {
     const title = this.title.trim();
     if (!title || this.adding()) return;
     this.adding.set(true);
-    this.api
+    this.boardWork.add(this.api
       .createTask(this.id(), { title, assigneeUserId: this.newAssignee, priority: this.newPriority, dueDate: this.newDue || null })
       .subscribe({
         next: () => {
@@ -314,21 +364,33 @@ export class ProjectDetail implements OnInit {
           this.adding.set(false);
           this.toast.error(messageOf(e));
         },
-      });
+      }));
   }
 
   protected move(task: ProjectTask, status: TaskStatus) {
-    if (task.status === status) return;
-    const before = this.tasks();
-    // Optimistic: show the move immediately, then roll back if the server refuses.
-    this.tasks.set(before.map((t) => (t.id === task.id ? { ...t, status } : t)));
-    this.api.updateTask(this.id(), task.id, this.toInput(task, { status })).subscribe({
-      next: () => this.refreshProject(),
+    if (task.status === status || this.moves().has(task.id) || this.project()?.isArchived) return;
+    this.recentlyMoved.set(new Set([task.id]));
+    this.moves.update((pending) => new Map(pending).set(task.id, status));
+    const settled = () => {
+      this.moves.update((pending) => {
+        const next = new Map(pending);
+        next.delete(task.id);
+        return next;
+      });
+      this.loadAll();
+    };
+    this.boardWork.add(this.api.moveTask(this.id(), task.id, status).subscribe({
+      next: (saved) => {
+        this.tasks.update((tasks) => tasks.map((current) => current.id === task.id && current.status === task.status
+          ? { ...current, status: saved.status, isOverdue: saved.isOverdue }
+          : current));
+        settled();
+      },
       error: (e) => {
-        this.tasks.set(before);
+        settled();
         this.toast.error(messageOf(e));
       },
-    });
+    }));
   }
 
   // ---- drag and drop (native HTML5, no library) ----
@@ -353,23 +415,27 @@ export class ProjectDetail implements OnInit {
 
   // ---- drawer ----
   protected open(task: ProjectTask) {
-    this.selected.set(task);
-    this.draft = this.toInput(task, {});
-    this.draftDescription = task.description ?? '';
-    this.draftDue = task.dueDate ?? '';
+    const stored = this.tasks().find((item) => item.id === task.id) ?? task;
+    this.selected.set(stored);
+    this.setDraft(this.toInput(stored));
+    this.conflict.set(false);
     this.commentText = '';
     this.comments.set([]);
-    this.api.comments(this.id(), task.id).subscribe({ next: (c) => this.comments.set(c), error: (e) => this.toast.error(messageOf(e)) });
+    this.refreshComments(stored);
   }
 
   protected close() {
+    this.commentRequest.unsubscribe();
     this.selected.set(null);
+    this.conflict.set(false);
   }
 
   protected saveTask(task: ProjectTask) {
     this.savingTask.set(true);
-    const input: TaskInput = { ...this.draft, title: this.draft.title.trim(), description: this.draftDescription.trim() || null, dueDate: this.draftDue || null };
-    this.api.updateTask(this.id(), task.id, input).subscribe({
+    const { status, ...input } = this.currentDraft();
+    this.boardWork.add(this.api.updateTask(this.id(), task.id, {
+      ...input, status: status === task.status ? undefined : status, editVersion: task.editVersion,
+    }).subscribe({
       next: () => {
         this.savingTask.set(false);
         this.toast.success('Task saved');
@@ -378,85 +444,147 @@ export class ProjectDetail implements OnInit {
       },
       error: (e) => {
         this.savingTask.set(false);
-        this.toast.error(messageOf(e));
+        if (e instanceof HttpErrorResponse && (e.status === 409 || e.status === 404)) {
+          this.conflict.set(true);
+          this.loadAll();
+        } else this.toast.error(messageOf(e));
       },
+    }));
+  }
+
+  protected rebaseDraft(original: ProjectTask, latest: ProjectTask) {
+    const draft = this.currentDraft();
+    const choose = <K extends keyof TaskInput>(key: K): TaskInput[K] =>
+      draft[key] === original[key] ? latest[key] : draft[key];
+    this.setDraft({
+      title: choose('title'), description: choose('description'), status: choose('status'),
+      priority: choose('priority'), assigneeUserId: choose('assigneeUserId'), dueDate: choose('dueDate'),
     });
+    this.selected.set(latest);
+    this.conflict.set(false);
   }
 
   protected async removeTask(task: ProjectTask) {
     if (!(await this.confirm.ask({ title: 'Delete this task?', message: `“${task.title}” and its comments will be removed.`, confirmLabel: 'Delete', danger: true }))) return;
-    this.api.deleteTask(this.id(), task.id).subscribe({
+    this.boardWork.add(this.api.deleteTask(this.id(), task.id).subscribe({
       next: () => {
         this.toast.success('Task deleted');
         this.close();
         this.loadAll();
       },
       error: (e) => this.toast.error(messageOf(e)),
-    });
+    }));
   }
 
   protected addComment(task: ProjectTask) {
     const body = this.commentText.trim();
     if (!body || this.commenting()) return;
     this.commenting.set(true);
-    this.api.addComment(this.id(), task.id, body).subscribe({
-      next: (c) => {
-        this.comments.update((list) => [...list, c]);
-        this.commentText = '';
+    this.boardWork.add(this.api.addComment(this.id(), task.id, body).subscribe({
+      next: () => {
+        if (this.selected()?.id === task.id) this.commentText = '';
         this.commenting.set(false);
-        this.tasks.update((list) => list.map((t) => (t.id === task.id ? { ...t, commentCount: t.commentCount + 1 } : t)));
+        this.loadAll();
       },
       error: (e) => {
         this.commenting.set(false);
         this.toast.error(messageOf(e));
       },
-    });
+    }));
   }
 
   protected deleteComment(task: ProjectTask, comment: TaskComment) {
-    this.api.deleteComment(this.id(), task.id, comment.id).subscribe({
-      next: () => {
-        this.comments.update((list) => list.filter((c) => c.id !== comment.id));
-        this.tasks.update((list) => list.map((t) => (t.id === task.id ? { ...t, commentCount: Math.max(0, t.commentCount - 1) } : t)));
-      },
+    this.boardWork.add(this.api.deleteComment(this.id(), task.id, comment.id).subscribe({
+      next: () => this.loadAll(),
       error: (e) => this.toast.error(messageOf(e)),
-    });
+    }));
   }
 
   // ---- project actions ----
   protected toggleArchive(p: Project) {
     const call = p.isArchived ? this.api.unarchive(p.id) : this.api.archive(p.id);
-    call.subscribe({
+    this.boardWork.add(call.subscribe({
       next: () => {
         this.toast.success(p.isArchived ? 'Project restored' : 'Project archived');
         this.loadAll();
       },
       error: (e) => this.toast.error(messageOf(e)),
-    });
+    }));
   }
 
   protected async deleteProject(p: Project) {
     if (!(await this.confirm.ask({ title: 'Delete this project?', message: `“${p.name}” and all of its tasks and comments will be permanently removed.`, confirmLabel: 'Delete project', danger: true }))) return;
-    this.api.delete(p.id).subscribe({
+    this.boardWork.add(this.api.delete(p.id).subscribe({
       next: () => {
         this.toast.success('Project deleted');
         this.router.navigate(['/projects']);
       },
       error: (e) => this.toast.error(messageOf(e)),
-    });
+    }));
   }
 
   // ---- data ----
-  private loadAll() {
-    this.refreshProject();
-    this.api.tasks(this.id()).subscribe({ next: (t) => this.tasks.set(t), error: (e) => this.toast.error(messageOf(e)) });
+  protected loadAll() {
+    this.refreshes.next();
   }
 
-  private refreshProject() {
-    this.api.get(this.id()).subscribe({ next: (p) => this.project.set(p), error: (e) => this.toast.error(messageOf(e)) });
+  private watchBoard(id: string) {
+    this.close();
+    this.project.set(null);
+    this.tasks.set([]);
+    this.members.set([]);
+    this.moves.set(new Map());
+    this.recentlyMoved.set(new Set());
+    this.boardError.set('');
+    this.adding.set(false);
+    this.savingTask.set(false);
+    this.commenting.set(false);
+    const work = this.boardWork = new Subscription();
+    work.add(this.refreshes.pipe(
+      debounceTime(45),
+      startWith(undefined),
+      switchMap(() => this.api.board(id).pipe(catchError((e) => {
+        this.boardError.set(messageOf(e));
+        if (e instanceof HttpErrorResponse && e.status === 404) this.project.set(null);
+        return EMPTY;
+      }))),
+    ).subscribe(({ project, tasks }) => {
+      const before = new Map(this.tasks().map((task) => [task.id, task.status]));
+      const changed = tasks.filter((task) => before.has(task.id) && before.get(task.id) !== task.status);
+      if (changed.length) this.recentlyMoved.set(new Set(changed.map((task) => task.id)));
+      this.tasks.set(tasks);
+      this.project.set(project);
+      this.boardError.set('');
+      const selected = this.latestTask();
+      if (selected) this.refreshComments(selected);
+    }));
+    work.add(this.teamApi.list().subscribe({ next: (m) => this.members.set(m), error: (e) => this.toast.error(messageOf(e)) }));
+    work.add(this.live.watch(id, (state) => this.connection.set(state), () => this.loadAll()));
+    return () => {
+      this.commentRequest.unsubscribe();
+      work.unsubscribe();
+    };
   }
 
-  private toInput(task: ProjectTask, changes: Partial<TaskInput>): TaskInput {
+  private refreshComments(task: ProjectTask) {
+    this.commentRequest.unsubscribe();
+    this.commentRequest = this.api.comments(this.id(), task.id).subscribe({
+      next: (comments) => this.comments.set(comments),
+      error: (e) => this.toast.error(messageOf(e)),
+    });
+  }
+
+  private currentDraft(): TaskInput {
+    return { ...this.draft, title: this.draft.title.trim(), description: this.draftDescription.trim() || null, dueDate: this.draftDue || null };
+  }
+
+  private setDraft(draft: TaskInput) {
+    this.draft = draft;
+    this.draftDescription = draft.description ?? '';
+    this.draftDue = draft.dueDate ?? '';
+  }
+
+  private toInput(task: ProjectTask): TaskInput {
     return {
       title: task.title,
       description: task.description,
@@ -464,7 +592,6 @@ export class ProjectDetail implements OnInit {
       priority: task.priority,
       assigneeUserId: task.assigneeUserId,
       dueDate: task.dueDate,
-      ...changes,
     };
   }
 
