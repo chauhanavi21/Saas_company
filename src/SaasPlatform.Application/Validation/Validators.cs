@@ -124,12 +124,22 @@ public class UpdateTaskRequestValidator : AbstractValidator<UpdateTaskRequest>
         RuleFor(x => x.Title).NotEmpty().WithMessage("Task title is required.")
             .MaximumLength(300).WithMessage("Task title must be 300 characters or fewer.");
         RuleFor(x => x.Description).MaximumLength(4000);
-        RuleFor(x => x.Status)
-            .Must(v => Enum.TryParse<ProjectTaskStatus>(v, true, out var s) && Enum.IsDefined(s) && !int.TryParse(v, out _))
-            .WithMessage($"Status must be one of: {string.Join(", ", Enum.GetNames<ProjectTaskStatus>())}.");
+        RuleFor(x => x.EditVersion).NotNull().WithMessage("The task version is required.");
+        RuleFor(x => x.Status).Must(MoveTaskRequestValidator.IsStatus).When(x => x.Status is not null)
+            .WithMessage(MoveTaskRequestValidator.StatusMessage);
         RuleFor(x => x.Priority).Must(CreateTaskRequestValidator.IsPriority).When(x => x.Priority is not null)
             .WithMessage(CreateTaskRequestValidator.PriorityMessage);
     }
+}
+
+public class MoveTaskRequestValidator : AbstractValidator<MoveTaskRequest>
+{
+    public MoveTaskRequestValidator() => RuleFor(x => x.Status).Must(IsStatus).WithMessage(StatusMessage);
+
+    internal static bool IsStatus(string? value) => Enum.TryParse<ProjectTaskStatus>(value, true, out var status)
+        && Enum.IsDefined(status) && !int.TryParse(value, out _);
+
+    internal static string StatusMessage => $"Status must be one of: {string.Join(", ", Enum.GetNames<ProjectTaskStatus>())}.";
 }
 
 public class AddCommentRequestValidator : AbstractValidator<AddCommentRequest>

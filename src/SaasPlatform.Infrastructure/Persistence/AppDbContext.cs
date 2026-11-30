@@ -80,6 +80,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ICurrentTenant
             // No database default: the entity already defaults to Medium. A database default made EF treat
             // Low (the enum's zero value) as "unset" and store Medium instead.
             e.Property(t => t.Priority).HasConversion<string>().HasMaxLength(20);
+            e.Property(t => t.EditVersion).IsConcurrencyToken();
             e.HasIndex(t => new { t.ProjectId, t.Status });
             e.HasIndex(t => t.AssigneeUserId);
             e.HasQueryFilter(t => t.TenantId == currentTenant.TenantId);

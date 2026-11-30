@@ -26,4 +26,5 @@ public class ProjectTask : BaseEntity, ITenantScoped
     public TaskPriority Priority { get; set; } = TaskPriority.Medium;
     public Guid? AssigneeUserId { get; set; }
     public DateOnly? DueDate { get; set; }
+    public Guid EditVersion { get; set; } = Guid.NewGuid();
 }

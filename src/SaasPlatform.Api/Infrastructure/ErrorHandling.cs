@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.EntityFrameworkCore;
 using SaasPlatform.Application.Common;
+using SaasPlatform.Application.Projects;
 
 namespace SaasPlatform.Api.Infrastructure;
 
@@ -15,6 +17,8 @@ public static class ErrorHandling
                 InvalidOperationException => (StatusCodes.Status400BadRequest, ex.Message),
                 KeyNotFoundException => (StatusCodes.Status404NotFound, ex.Message),
                 ForbiddenException => (StatusCodes.Status403Forbidden, ex.Message),
+                TaskEditConflictException => (StatusCodes.Status409Conflict, ex.Message),
+                DbUpdateConcurrencyException => (StatusCodes.Status409Conflict, new TaskEditConflictException().Message),
                 BadHttpRequestException => (StatusCodes.Status400BadRequest, "The request body is invalid."),
                 _ => (StatusCodes.Status500InternalServerError, "An unexpected error occurred.")
             };
