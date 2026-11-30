@@ -1,5 +1,12 @@
-import { expect, test } from '@playwright/test';
-import { addTask, createProjectAndOpen, register } from './helpers';
+import { HubConnectionBuilder, HttpTransportType } from '@microsoft/signalr';
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import { addTask, createProjectAndOpen, newAccount, PASSWORD, register } from './helpers';
+
+const api = 'http://localhost:5000/api';
+
+async function accessToken(page: Page): Promise<string> {
+  return page.evaluate(() => JSON.parse(localStorage.getItem('saas.session.v2')!).token);
+}
 
 test.describe('projects', () => {
   test('a new workspace shows the empty state, then a created project, and search narrows the list', async ({ page }) => {
@@ -27,11 +34,94 @@ test.describe('projects', () => {
     await other.goto('/projects');
     await expect(other.getByText('No projects yet')).toBeVisible();
     await expect(other.getByText('Private to the first company')).toHaveCount(0);
+    const projectId = new URL(page.url()).pathname.split('/').at(-1)!;
+    const token = await accessToken(other);
+    const connection = new HubConnectionBuilder().withUrl(`${api}/hubs/project-board`, {
+      accessTokenFactory: () => token,
+      transport: HttpTransportType.LongPolling,
+      withCredentials: false,
+    }).build();
+    await connection.start();
+    try {
+      expect(await connection.invoke('WatchProject', projectId)).toBe(false);
+    } finally {
+      await connection.stop();
+    }
     await other.context().close();
   });
 });
 
 test.describe('board', () => {
+  test('teammates see moves and edits live and can recover a conflicting draft', async ({ page, browser, baseURL }) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await register(page);
+    await createProjectAndOpen(page);
+    await addTask(page, 'Initial title');
+    await expect(page.getByText('Live updates', { exact: true })).toBeVisible();
+
+    const teammate = newAccount('Teammate');
+    const invite = await page.request.post(`${api}/invitations`, {
+      headers: { Authorization: `Bearer ${await accessToken(page)}` },
+      data: { email: teammate.email, role: 'Member' },
+    });
+    expect(invite.ok()).toBe(true);
+    const { token } = await invite.json();
+    const context = await browser.newContext({ baseURL, reducedMotion: 'reduce' });
+    try {
+      const peer = await context.newPage();
+      let socket: WebSocketRoute | undefined;
+      await peer.routeWebSocket(/\/api\/hubs\/project-board/, (route) => {
+        socket = route;
+        route.connectToServer();
+      });
+      await peer.goto(`/auth/accept-invite?token=${encodeURIComponent(token)}`);
+      await peer.locator('#name').fill(teammate.fullName);
+      await peer.locator('#password').fill(PASSWORD);
+      await peer.locator('button[type=submit]').click();
+      await expect(peer).toHaveURL(/\/dashboard/);
+      await peer.goto(page.url());
+      await expect(peer.getByText('Live updates', { exact: true })).toBeVisible();
+
+      const inProgress = (tab: Page) => tab.getByRole('region', { name: 'In progress column' });
+      const open = (tab: Page, title: string) => tab.locator('[draggable=true]').filter({ hasText: title }).getByRole('button').first().click();
+      const save = (tab: Page) => tab.getByRole('button', { name: 'Save changes' }).click();
+      await open(page, 'Initial title');
+      await page.locator('#d-title').fill('Renamed while moving');
+      await peer.locator('[draggable=true]').first().dragTo(inProgress(peer));
+      await expect(inProgress(page).getByText('Initial title', { exact: true })).toBeVisible();
+      const animation = (tab: Page) => inProgress(tab).locator('[draggable=true]').evaluate((card) => getComputedStyle(card).animationName);
+      expect(await animation(page)).toBe('board-card-enter');
+      expect(await animation(peer)).toBe('none');
+      await save(page);
+      await expect(inProgress(peer).getByText('Renamed while moving', { exact: true })).toBeVisible();
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+
+      await open(peer, 'Renamed while moving');
+      await peer.locator('#d-title').fill('Teammate draft');
+      await open(page, 'Renamed while moving');
+      await page.locator('#d-desc').fill('Added by the first teammate');
+      await save(page);
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+      await save(peer);
+      await expect(peer.getByText('This task changed. Your draft is still here.')).toBeVisible();
+      await expect(peer.locator('#d-title')).toHaveValue('Teammate draft');
+      await peer.getByRole('button', { name: 'Apply my edits to latest version' }).click();
+      await expect(peer.locator('#d-desc')).toHaveValue('Added by the first teammate');
+      await save(peer);
+      await expect(inProgress(page).getByText('Teammate draft', { exact: true })).toBeVisible();
+
+      const previousSocket = socket;
+      expect(previousSocket).toBeDefined();
+      await previousSocket!.close({ code: 1001, reason: 'Test reconnect' });
+      await expect.poll(() => socket !== previousSocket).toBe(true);
+      await expect(peer.getByText('Live updates', { exact: true })).toBeVisible();
+      await addTask(page, 'Added after reconnect');
+      await expect(peer.getByText('Added after reconnect', { exact: true })).toBeVisible();
+    } finally {
+      await context.close();
+    }
+  });
+
   test('a task added with Enter appears in a column and clears the field', async ({ page }) => {
     await register(page);
     await createProjectAndOpen(page);
@@ -48,7 +138,7 @@ test.describe('board', () => {
     // The board moves the card at once and rolls it back if the server refuses, so what is on screen
     // straight after the drop is only a promise. Wait for the server's answer before checking the result
     // or reloading; a reload sooner would abort the request and lose the move.
-    const stored = page.waitForResponse((r) => /\/tasks\/[^/]+$/.test(r.url()) && r.request().method() === 'PUT');
+    const stored = page.waitForResponse((r) => /\/tasks\/[^/]+\/status$/.test(r.url()) && r.request().method() === 'PATCH');
     await columns.nth(0).locator('[draggable=true]').first().dragTo(columns.nth(1));
     expect((await stored).ok()).toBe(true);
     await expect(columns.nth(1).locator('[draggable=true]')).toHaveCount(1);

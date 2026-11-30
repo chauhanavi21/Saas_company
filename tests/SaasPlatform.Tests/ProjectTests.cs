@@ -84,12 +84,59 @@ public class ProjectTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var t1 = (await NewTask(admin, pid, new { title = "A" })).Id();
         await NewTask(admin, pid, new { title = "B" });
 
-        var moved = await admin.Put($"/api/projects/{pid}/tasks/{t1}", new { title = "A", status = "done" });
+        var moved = await admin.Send(HttpMethod.Patch, $"/api/projects/{pid}/tasks/{t1}/status", new { status = "done" });
         Assert.Equal("Done", (await moved.Element()).GetProperty("status").GetString());
 
         var project = await (await admin.Get($"/api/projects/{pid}")).Element();
         Assert.Equal(2, project.GetProperty("taskCount").GetInt32());
         Assert.Equal(1, project.GetProperty("doneCount").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_status_only_move_and_a_title_edit_preserve_both_changes(int order)
+    {
+        var admin = await factory.RegisterCompany();
+        var teammate = await factory.AddMember(admin);
+        var pid = await NewProject(admin);
+        var task = await NewTask(admin, pid, new { title = "Original", assigneeUserId = teammate.Session.UserId });
+        var route = $"/api/projects/{pid}/tasks/{task.Id()}";
+        Task<HttpResponseMessage> Move() => teammate.Send(HttpMethod.Patch, route + "/status", new { status = "InProgress" });
+        Task<HttpResponseMessage> Rename() => admin.Put(route, new { title = "Renamed", assigneeUserId = teammate.Session.UserId, editVersion = task.Id("editVersion") });
+        HttpResponseMessage[] responses = order switch
+        {
+            0 => [await Rename(), await Move()],
+            1 => [await Move(), await Rename()],
+            _ => await Task.WhenAll(Rename(), Move())
+        };
+        Assert.All(responses, response => Assert.Equal(HttpStatusCode.OK, response.StatusCode));
+        var board = await (await admin.Get($"/api/projects/{pid}/board")).Element();
+        var latest = Assert.Single(board.GetProperty("tasks").EnumerateArray());
+        Assert.Equal("Renamed", latest.GetProperty("title").GetString());
+        Assert.Equal("InProgress", latest.GetProperty("status").GetString());
+        Assert.Equal(teammate.Session.UserId, latest.Id("assigneeUserId"));
+    }
+
+    [Fact]
+    public async Task A_stale_detail_edit_conflicts_and_a_current_edit_can_be_retried()
+    {
+        var admin = await factory.RegisterCompany();
+        var teammate = await factory.AddMember(admin);
+        var pid = await NewProject(admin);
+        var task = await NewTask(admin, pid, new { title = "Original" });
+        var route = $"/api/projects/{pid}/tasks/{task.Id()}";
+        var original = task.Id("editVersion");
+        var first = await admin.Put(route, new { title = "First edit", editVersion = original });
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var current = (await first.Element()).Id("editVersion");
+        Assert.NotEqual(original, current);
+        Assert.Equal(HttpStatusCode.Conflict, (await teammate.Put(route, new { title = "Stale draft", editVersion = original })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await teammate.Put(route, new { title = "Missing version" })).StatusCode);
+        var retry = await teammate.Put(route, new { title = "Reviewed draft", editVersion = current });
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        Assert.Equal("Reviewed draft", (await retry.Element()).GetProperty("title").GetString());
     }
 
     [Fact]
@@ -101,7 +148,7 @@ public class ProjectTests(ApiFactory factory) : IClassFixture<ApiFactory>
         await NewTask(admin, pid, new { title = "Write docs", assigneeUserId = member.Session.UserId });
         var done = (await NewTask(admin, pid, new { title = "Ship release", assigneeUserId = admin.Session.UserId })).Id();
         await NewTask(admin, pid, new { title = "Fix bug" });
-        await admin.Put($"/api/projects/{pid}/tasks/{done}", new { title = "Ship release", status = "Done", assigneeUserId = admin.Session.UserId });
+        await admin.Send(HttpMethod.Patch, $"/api/projects/{pid}/tasks/{done}/status", new { status = "Done" });
 
         Assert.Equal(3, (await (await admin.Get($"/api/projects/{pid}/tasks")).List()).Count);
         Assert.Single(await (await admin.Get($"/api/projects/{pid}/tasks?search=docs")).List());
@@ -120,7 +167,7 @@ public class ProjectTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var late = (await NewTask(admin, pid, new { title = "Late", dueDate = "2020-01-01" }));
         Assert.True(late.GetProperty("isOverdue").GetBoolean());
 
-        var done = await admin.Put($"/api/projects/{pid}/tasks/{late.Id()}", new { title = "Late", status = "Done", dueDate = "2020-01-01" });
+        var done = await admin.Send(HttpMethod.Patch, $"/api/projects/{pid}/tasks/{late.Id()}/status", new { status = "Done" });
         Assert.False((await done.Element()).GetProperty("isOverdue").GetBoolean());
     }
 
@@ -132,7 +179,7 @@ public class ProjectTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var p2 = await NewProject(admin, "Two");
         var tid = (await NewTask(admin, p1, new { title = "T" })).Id();
 
-        Assert.Equal(HttpStatusCode.NotFound, (await admin.Put($"/api/projects/{p2}/tasks/{tid}", new { title = "T", status = "Done" })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.Send(HttpMethod.Patch, $"/api/projects/{p2}/tasks/{tid}/status", new { status = "Done" })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await admin.Delete($"/api/projects/{p2}/tasks/{tid}")).StatusCode);
     }
 
@@ -175,7 +222,7 @@ public class ProjectTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var done = (await NewTask(admin, pid, new { title = "Done one", assigneeUserId = admin.Session.UserId })).Id();
         await NewTask(admin, pid, new { title = "Mine soon", assigneeUserId = admin.Session.UserId, dueDate = "2031-01-01" });
         await NewTask(admin, pid, new { title = "Overdue", dueDate = "2020-01-01" });
-        await admin.Put($"/api/projects/{pid}/tasks/{done}", new { title = "Done one", status = "Done", assigneeUserId = admin.Session.UserId });
+        await admin.Send(HttpMethod.Patch, $"/api/projects/{pid}/tasks/{done}/status", new { status = "Done" });
 
         var d = await (await admin.Get("/api/dashboard")).Element();
         Assert.Equal(1, d.GetProperty("activeProjects").GetInt32());
@@ -223,7 +270,7 @@ public class ProjectTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var admin = await factory.RegisterCompany();
         var pid = await NewProject(admin, "Tracked");
         var tid = (await NewTask(admin, pid, new { title = "Step" })).Id();
-        await admin.Put($"/api/projects/{pid}/tasks/{tid}", new { title = "Step", status = "InProgress" });
+        await admin.Send(HttpMethod.Patch, $"/api/projects/{pid}/tasks/{tid}/status", new { status = "InProgress" });
 
         var feed = await (await admin.Get("/api/activity")).List();
         var actions = feed.Select(a => a.GetProperty("action").GetString()).ToList();
@@ -276,9 +323,9 @@ public class ProjectTests(ApiFactory factory) : IClassFixture<ApiFactory>
     {
         var admin = await factory.RegisterCompany();
         var pid = await NewProject(admin);
-        var tid = (await NewTask(admin, pid, new { title = "t", priority = "High" })).Id();
+        var task = await NewTask(admin, pid, new { title = "t", priority = "High" });
 
-        var updated = await (await admin.Put($"/api/projects/{pid}/tasks/{tid}", new { title = "t", status = "Todo", priority })).Element();
+        var updated = await (await admin.Put($"/api/projects/{pid}/tasks/{task.Id()}", new { title = "t", priority, editVersion = task.Id("editVersion") })).Element();
         Assert.Equal(priority, updated.GetProperty("priority").GetString());
         Assert.Equal(priority, await StoredPriority(admin, pid, "t"));
     }

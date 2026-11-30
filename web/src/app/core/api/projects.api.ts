@@ -26,6 +26,7 @@ export interface ProjectTask {
   dueDate: string | null;
   commentCount: number;
   isOverdue: boolean;
+  editVersion: string;
 }
 
 export interface TaskComment {
@@ -66,6 +67,9 @@ export class ProjectsApi {
   get(id: string) {
     return this.http.get<Project>(`${this.base}/${id}`);
   }
+  board(id: string) {
+    return this.http.get<{ project: Project; tasks: ProjectTask[] }>(`${this.base}/${id}/board`);
+  }
   create(name: string, description: string | null) {
     return this.http.post<Project>(this.base, { name, description });
   }
@@ -99,8 +103,11 @@ export class ProjectsApi {
       priority: input.priority ?? 'Medium',
     });
   }
-  updateTask(projectId: string, taskId: string, input: TaskInput) {
+  updateTask(projectId: string, taskId: string, input: Omit<TaskInput, 'status'> & { status?: TaskStatus; editVersion: string }) {
     return this.http.put<ProjectTask>(`${this.base}/${projectId}/tasks/${taskId}`, input);
+  }
+  moveTask(projectId: string, taskId: string, status: TaskStatus) {
+    return this.http.patch<ProjectTask>(`${this.base}/${projectId}/tasks/${taskId}/status`, { status });
   }
   deleteTask(projectId: string, taskId: string) {
     return this.http.delete<void>(`${this.base}/${projectId}/tasks/${taskId}`);

@@ -6,13 +6,16 @@ using SaasPlatform.Domain.Entities;
 namespace SaasPlatform.Application.Projects;
 
 public record ProjectDto(Guid Id, string Name, string? Description, bool IsArchived, int TaskCount, int DoneCount, DateTime CreatedAtUtc);
+public record ProjectBoardDto(ProjectDto Project, List<TaskDto> Tasks);
 public record SaveProjectRequest(string Name, string? Description);
 
 public record TaskDto(
     Guid Id, Guid ProjectId, string Title, string? Description, string Status, string Priority,
-    Guid? AssigneeUserId, DateOnly? DueDate, int CommentCount, bool IsOverdue);
+    Guid? AssigneeUserId, DateOnly? DueDate, int CommentCount, bool IsOverdue, Guid EditVersion);
 public record CreateTaskRequest(string Title, string? Description, Guid? AssigneeUserId, DateOnly? DueDate, string? Priority);
-public record UpdateTaskRequest(string Title, string? Description, string Status, Guid? AssigneeUserId, DateOnly? DueDate, string? Priority);
+public record UpdateTaskRequest(string Title, string? Description, string? Status, Guid? AssigneeUserId, DateOnly? DueDate, string? Priority, Guid? EditVersion);
+public record MoveTaskRequest(string Status);
+public class TaskEditConflictException() : Exception("This task changed. Review the current task before saving again.");
 
 public record CommentDto(Guid Id, Guid AuthorUserId, string AuthorName, string Body, DateTime CreatedAtUtc, bool CanDelete);
 public record AddCommentRequest(string Body);
@@ -23,6 +26,7 @@ public interface IProjectService
 {
     Task<List<ProjectDto>> ListAsync(bool includeArchived, string? search, CancellationToken ct);
     Task<ProjectDto> GetAsync(Guid id, CancellationToken ct);
+    Task<ProjectBoardDto> GetBoardAsync(Guid id, CancellationToken ct);
     Task<ProjectDto> CreateAsync(SaveProjectRequest request, CancellationToken ct);
     Task<ProjectDto> UpdateAsync(Guid id, SaveProjectRequest request, CancellationToken ct);
     Task SetArchivedAsync(Guid id, bool archived, CancellationToken ct);
@@ -31,6 +35,7 @@ public interface IProjectService
     Task<List<TaskDto>> ListTasksAsync(Guid projectId, TaskQuery query, CancellationToken ct);
     Task<TaskDto> CreateTaskAsync(Guid projectId, CreateTaskRequest request, CancellationToken ct);
     Task<TaskDto> UpdateTaskAsync(Guid projectId, Guid taskId, UpdateTaskRequest request, CancellationToken ct);
+    Task<TaskDto> MoveTaskAsync(Guid projectId, Guid taskId, MoveTaskRequest request, CancellationToken ct);
     Task DeleteTaskAsync(Guid projectId, Guid taskId, CancellationToken ct);
 
     Task<List<CommentDto>> ListCommentsAsync(Guid projectId, Guid taskId, CancellationToken ct);
@@ -84,6 +89,14 @@ public class ProjectService(
         return new ProjectDto(project.Id, project.Name, project.Description, false, 0, 0, project.CreatedAtUtc);
     }
 
+    public async Task<ProjectBoardDto> GetBoardAsync(Guid id, CancellationToken ct)
+    {
+        var project = await FindProjectAsync(id, ct);
+        var tasks = await QueryTasksAsync(id, new TaskQuery(null, null, null, false), ct);
+        return new ProjectBoardDto(new ProjectDto(project.Id, project.Name, project.Description, project.IsArchived,
+            tasks.Count, tasks.Count(t => t.Status == nameof(ProjectTaskStatus.Done)), project.CreatedAtUtc), tasks);
+    }
+
     public async Task<ProjectDto> UpdateAsync(Guid id, SaveProjectRequest request, CancellationToken ct)
     {
         var project = await FindProjectAsync(id, ct);
@@ -113,7 +126,11 @@ public class ProjectService(
     public async Task<List<TaskDto>> ListTasksAsync(Guid projectId, TaskQuery query, CancellationToken ct)
     {
         await FindProjectAsync(projectId, ct);
+        return await QueryTasksAsync(projectId, query, ct);
+    }
 
+    private async Task<List<TaskDto>> QueryTasksAsync(Guid projectId, TaskQuery query, CancellationToken ct)
+    {
         var q = db.Tasks.Where(t => t.ProjectId == projectId);
         if (!string.IsNullOrWhiteSpace(query.Search))
             q = q.Where(t => EF.Functions.Like(t.Title, $"%{Escape(query.Search.Trim())}%", "\\"));
@@ -160,8 +177,10 @@ public class ProjectService(
 
     public async Task<TaskDto> UpdateTaskAsync(Guid projectId, Guid taskId, UpdateTaskRequest request, CancellationToken ct)
     {
+        await EnsureProjectOpenAsync(projectId, ct);
         var task = await FindTaskAsync(projectId, taskId, ct);
-        var status = Enum.Parse<ProjectTaskStatus>(request.Status, ignoreCase: true); // validated by FluentValidation
+        if (task.EditVersion != request.EditVersion) throw new TaskEditConflictException();
+        var status = request.Status is null ? task.Status : Enum.Parse<ProjectTaskStatus>(request.Status, ignoreCase: true);
         await EnsureAssigneeInTenantAsync(request.AssigneeUserId, ct);
 
         var moved = task.Status != status;
@@ -173,13 +192,41 @@ public class ProjectService(
         task.AssigneeUserId = request.AssigneeUserId;
         task.DueDate = request.DueDate;
         if (ParsePriority(request.Priority) is { } p) task.Priority = p;
+        task.EditVersion = Guid.NewGuid();
 
         if (moved) activity.Record("task.moved", "Task", task.Id, $"{task.Title} → {Label(status)}");
         else if (reassigned) activity.Record("task.assigned", "Task", task.Id, task.Title);
         await db.SaveChangesAsync(ct);
 
-        var comments = await db.TaskComments.CountAsync(c => c.TaskId == task.Id, ct);
-        return ToDto(task, comments, DateOnly.FromDateTime(DateTime.UtcNow));
+        return await ReadTaskDtoAsync(task, ct);
+    }
+
+    public async Task<TaskDto> MoveTaskAsync(Guid projectId, Guid taskId, MoveTaskRequest request, CancellationToken ct)
+    {
+        await EnsureProjectOpenAsync(projectId, ct);
+        var task = await FindTaskAsync(projectId, taskId, ct);
+        var status = Enum.Parse<ProjectTaskStatus>(request.Status, ignoreCase: true);
+        if (task.Status == status) return await ReadTaskDtoAsync(task, ct);
+
+        task.Status = status;
+        activity.Record("task.moved", "Task", task.Id, $"{task.Title} → {Label(status)}");
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException ex) when (ex.Entries.Count == 1 && ReferenceEquals(ex.Entries[0].Entity, task))
+        {
+            // A detail edit can race a move. Reload its committed version and retry only the status change.
+            var entry = ex.Entries[0];
+            await entry.ReloadAsync(ct);
+            if (entry.State == EntityState.Detached) throw new KeyNotFoundException("Task not found.");
+            await EnsureProjectOpenAsync(projectId, ct);
+            if (task.Status == status) return await ReadTaskDtoAsync(task, ct);
+            task.Status = status;
+            await db.SaveChangesAsync(ct);
+        }
+
+        return await ReadTaskDtoAsync(task, ct);
     }
 
     public async Task DeleteTaskAsync(Guid projectId, Guid taskId, CancellationToken ct)
@@ -238,6 +285,19 @@ public class ProjectService(
         await db.Tasks.FirstOrDefaultAsync(t => t.Id == taskId && t.ProjectId == projectId, ct)
         ?? throw new KeyNotFoundException("Task not found.");
 
+    private async Task EnsureProjectOpenAsync(Guid projectId, CancellationToken ct)
+    {
+        var archived = await db.Projects.Where(p => p.Id == projectId).Select(p => (bool?)p.IsArchived).SingleOrDefaultAsync(ct);
+        if (archived is null) throw new KeyNotFoundException("Project not found.");
+        if (archived is true) throw new InvalidOperationException("This project is archived.");
+    }
+
+    private async Task<TaskDto> ReadTaskDtoAsync(ProjectTask task, CancellationToken ct)
+    {
+        var comments = await db.TaskComments.CountAsync(c => c.TaskId == task.Id, ct);
+        return ToDto(task, comments, DateOnly.FromDateTime(DateTime.UtcNow));
+    }
+
     /// <summary>Prevents assigning a task to a user from a different company (the Users filter hides them).</summary>
     private async Task EnsureAssigneeInTenantAsync(Guid? userId, CancellationToken ct)
     {
@@ -263,5 +323,5 @@ public class ProjectService(
 
     private static TaskDto ToDto(ProjectTask t, int comments, DateOnly today) =>
         new(t.Id, t.ProjectId, t.Title, t.Description, t.Status.ToString(), t.Priority.ToString(),
-            t.AssigneeUserId, t.DueDate, comments, t.Status != ProjectTaskStatus.Done && t.DueDate is { } d && d < today);
+            t.AssigneeUserId, t.DueDate, comments, t.Status != ProjectTaskStatus.Done && t.DueDate is { } d && d < today, t.EditVersion);
 }

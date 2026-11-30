@@ -53,7 +53,11 @@ public class TeamService(IApplicationDbContext db, ICurrentUser currentUser, IAc
 
         // Work assigned to them goes back to the pool instead of dangling on a person who can't see it.
         var assigned = await db.Tasks.Where(t => t.AssigneeUserId == userId).ToListAsync(ct);
-        foreach (var t in assigned) t.AssigneeUserId = null;
+        foreach (var t in assigned)
+        {
+            t.AssigneeUserId = null;
+            t.EditVersion = Guid.NewGuid();
+        }
 
         // End their sessions so a removed person can't keep refreshing into the company.
         var sessions = await db.RefreshTokens.Where(r => r.UserId == userId && r.RevokedAtUtc == null).ToListAsync(ct);

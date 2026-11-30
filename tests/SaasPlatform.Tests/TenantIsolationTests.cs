@@ -47,9 +47,12 @@ public class TenantIsolationTests(ApiFactory factory) : IClassFixture<ApiFactory
         var cid = (await (await a.Post($"/api/projects/{pid}/tasks/{tid}/comments", new { body = "private" })).Element()).Id();
 
         Assert.Equal(HttpStatusCode.NotFound, (await b.Get($"/api/projects/{pid}/tasks")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await b.Get($"/api/projects/{pid}/board")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await b.Post($"/api/projects/{pid}/tasks", new { title = "x" })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound,
-            (await b.Put($"/api/projects/{pid}/tasks/{tid}", new { title = "x", status = "Done" })).StatusCode);
+            (await b.Put($"/api/projects/{pid}/tasks/{tid}", new { title = "x", editVersion = Guid.Empty })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await b.Send(HttpMethod.Patch, $"/api/projects/{pid}/tasks/{tid}/status", new { status = "Done" })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await b.Delete($"/api/projects/{pid}/tasks/{tid}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await b.Get($"/api/projects/{pid}/tasks/{tid}/comments")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await b.Delete($"/api/projects/{pid}/tasks/{tid}/comments/{cid}")).StatusCode);

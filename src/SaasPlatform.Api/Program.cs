@@ -17,6 +17,7 @@ builder.Services.AddInfrastructure(builder.Configuration);
 builder.Services.AddControllers(o => o.Filters.Add<ValidationFilter>());
 builder.Services.AddOpenApi();
 builder.Services.AddHealthChecks();
+builder.Services.AddSignalR();
 builder.Services.AddApiRateLimiting(builder.Configuration);
 
 // Validation parameters are built from IOptions<JwtSettings> on first use (not at registration time), so the
@@ -43,6 +44,16 @@ builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationSc
             RoleClaimType = "role",
             NameClaimType = "name",
             ClockSkew = TimeSpan.FromSeconds(30)
+        };
+        o.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =>
+            {
+                // Browser WebSockets cannot set Authorization headers. Accept the query token only on this upgrade.
+                if (context.HttpContext.WebSockets.IsWebSocketRequest && context.Request.Path == ProjectBoardHub.Path)
+                    context.Token = context.Request.Query["access_token"].FirstOrDefault();
+                return Task.CompletedTask;
+            }
         };
     });
 builder.Services.AddAuthorization();
@@ -75,11 +86,15 @@ if (app.Configuration.GetValue("Database:MigrateOnStartup", true))
 }
 
 app.UseCors();
+var webSockets = new WebSocketOptions();
+foreach (var origin in origins) webSockets.AllowedOrigins.Add(origin);
+app.UseWebSockets(webSockets);
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
+app.MapHub<ProjectBoardHub>(ProjectBoardHub.Path, options => options.CloseOnAuthenticationExpiration = true);
 app.MapHealthChecks("/health");
 
 app.Run();

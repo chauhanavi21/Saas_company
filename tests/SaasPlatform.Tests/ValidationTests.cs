@@ -66,7 +66,7 @@ public class ValidationTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var pid = (await (await admin.Post("/api/projects", new { name = "P" })).Element()).Id();
         var tid = (await (await admin.Post($"/api/projects/{pid}/tasks", new { title = "T" })).Element()).Id();
 
-        var res = await admin.Put($"/api/projects/{pid}/tasks/{tid}", new { title = "T", status });
+        var res = await admin.Send(HttpMethod.Patch, $"/api/projects/{pid}/tasks/{tid}/status", new { status });
         Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
     }
 
